@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <meta name="color-scheme" content="light">
+    <title>Antelope · PQ Lab</title>
+    <link rel="icon" href="mark.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="demo.css">
+    <script defer src="demo.js"></script>
+</head>
+<body>
+<header class="topbar">
+    <div class="frame topbar-inner">
+        <div class="brand"><img width="35" height="35" src="mark.svg" alt="">Antelope<span>PQ Lab</span></div>
+        <div class="network"><i id="connection"></i><b id="network-name">本地测试网</b><span id="topology"></span></div>
+        <button class="plain" id="language" type="button" aria-label="English">EN</button>
+        <button class="plain reset" id="reset" type="button" disabled></button>
+    </div>
+</header>
+<main class="frame">
+    <div class="page-title">
+        <h1 id="title">后量子迁移演示</h1>
+        <button class="chain" id="chain" hidden></button>
+        <button class="auto" id="auto" type="button" disabled></button>
+    </div>
+    <div class="notice" id="notice" role="alert" hidden></div>
+    <div class="workspace">
+        <aside class="rail surface">
+            <div class="rail-heading">
+                <h2 id="steps-title">迁移步骤</h2>
+                <span id="counter">0 / 10</span>
+            </div>
+            <div class="progress"><div id="progress"></div></div>
+            <nav id="steps" aria-labelledby="steps-title"></nav>
+            <button id="compare" class="compare" type="button" disabled></button>
+        </aside>
+        <div class="main-panel">
+            <section class="overview surface">
+                <div class="hero">
+                    <div class="art" aria-hidden="true"></div>
+                    <div class="focus">
+                        <div class="kicker" id="kicker"></div>
+                        <h2 id="headline">连接本地测试网</h2>
+                        <p id="description">正在读取节点状态和演示进度…</p>
+                        <div class="actions">
+                            <button class="primary" id="next" type="button" disabled>正在连接…</button>
+                            <button class="proof-link" id="last-action" type="button" hidden></button>
+                        </div>
+                    </div>
+                </div>
+                <div class="metrics" id="metrics"></div>
+            </section>
+            <section class="monitor surface">
+                <div class="toolbar">
+                    <div class="tabs" role="tablist" aria-label="Explorer">
+                        <button id="tab-blocks" role="tab" aria-selected="true" aria-controls="blocks"></button>
+                        <button id="tab-events" role="tab" aria-selected="false" aria-controls="events"></button>
+                        <button id="tab-wallet" role="tab" aria-selected="false" aria-controls="wallet"></button>
+                    </div>
+                    <form class="search" id="search">
+                        <span id="search-icon"></span>
+                        <input id="query" autocomplete="off" maxlength="66" aria-label="区块高度或交易 ID">
+                        <button type="submit" id="lookup"></button>
+                    </form>
+                </div>
+                <div class="tab-panel" id="blocks" role="tabpanel" aria-labelledby="tab-blocks"></div>
+                <div class="tab-panel" id="events" role="tabpanel" aria-labelledby="tab-events" hidden></div>
+                <div class="tab-panel" id="wallet" role="tabpanel" aria-labelledby="tab-wallet" hidden>
+                    <div id="wallet-empty"></div>
+                    <form id="send" hidden>
+                        <div class="wallet-summary" id="summary"></div>
+                        <div class="key-list" id="keys"></div>
+                        <div class="compose">
+                            <label for="message" class="mono">hello::hi</label>
+                            <input type="text" id="message" required maxlength="80" value="Hello, Antelope!" autocomplete="off">
+                            <button class="send-button" id="submit-tx" type="submit" disabled></button>
+                        </div>
+                        <div id="wallet-note"></div>
+                    </form>
+                </div>
+            </section>
+        </div>
+    </div>
+    <footer>
+        <span id="footnote"></span>
+        <span class="mono">Spring &nbsp; × &nbsp; WharfKit</span>
+    </footer>
+</main>
+<dialog id="detail" aria-labelledby="detail-heading">
+    <header>
+        <h2 id="detail-heading"></h2>
+        <button class="icon" id="close"></button>
+    </header>
+    <div id="detail-body"></div>
+</dialog>
+<dialog id="confirm" aria-labelledby="confirm-heading">
+    <h2 id="confirm-heading"></h2>
+    <p id="confirm-text"></p>
+    <div class="actions">
+        <button id="cancel" class="plain"></button>
+        <button id="rebuild" class="send-button"></button>
+    </div>
+</dialog>
+<div id="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

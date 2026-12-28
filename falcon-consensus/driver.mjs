@@ -1,0 +1,358 @@
+#!/usr/bin/env node
+// Each invocation is a fresh SDK process. Private inputs arrive on stdin or
+// through the runner's private key backup; stdout contains public evidence.
+import assert from 'node:assert/strict'
+import {createRequire} from 'node:module'
+import {readFile, writeFile} from 'node:fs/promises'
+import {resolve} from 'node:path'
+
+const wharfkitIndex = process.argv.indexOf('--wharfkit')
+assert(wharfkitIndex > 0, '--wharfkit is required')
+const wharfkit = resolve(process.argv[wharfkitIndex + 1])
+const require = createRequire(`${wharfkit}/packages/wallet-plugin-privatekey/package.json`)
+const {
+    APIClient, PrivateKey, PublicKey, Serializer, Session,
+} = require('@wharfkit/session')
+const {WalletPluginPrivateKey} = require('./lib/wallet-plugin-privatekey.js')
+const cryptoRequire = createRequire(`${wharfkit}/packages/antelope/package.json`)
+const {ml_dsa87} = cryptoRequire('@noble/post-quantum/ml-dsa.js')
+const {falcon1024padded} = cryptoRequire('@noble/post-quantum/falcon.js')
+const {
+    Falcon1024, signFalconFinalizerProof, verifyFalconFinalizerProof,
+    signFinalizerProof, verifyFinalizerProof,
+} = cryptoRequire('./lib/antelope.js')
+const {bls12_381} = cryptoRequire('@noble/curves/bls12-381.js')
+
+let source = ''
+for await (const chunk of process.stdin) source += chunk
+const input = JSON.parse(source)
+const secrets = []
+const requests = []
+const redact = (value) => {
+    let result = String(value)
+    for (const secret of secrets) result = result.split(secret).join('[REDACTED]')
+    return result.replace(/PVT_(?:MLDSA87|FALCON1024)_[1-9A-HJ-NP-Za-km-z]+/g, '[REDACTED PQ PRIVATE KEY]')
+}
+
+async function encodedKey() {
+    let value = input.privateKey
+    if (input.backup) {
+        const backup = JSON.parse(await readFile(input.backup, 'utf8'))
+        secrets.push(...Object.values(backup))
+        value = backup[input.key || 'active']
+    }
+    assert.equal(typeof value, 'string', 'A private key is required')
+    secrets.push(value)
+    return value
+}
+
+async function trackedFetch(url, options) {
+    const response = await fetch(url, options)
+    const evidence = {path: new URL(String(url)).pathname, status: response.status}
+    try {
+        const body = await response.clone().json()
+        const exception = body?.processed?.except || body?.error
+        if (exception) {
+            evidence.exception = {
+                code: exception.code,
+                name: exception.name,
+                message: exception.message || exception.what,
+            }
+        }
+        if (body?.transaction_id) evidence.transactionId = body.transaction_id
+        if (body?.processed?.receipt) evidence.receipt = body.processed.receipt
+    } catch {
+        // Non-JSON errors remain visible through HTTP status and the SDK error.
+    }
+    requests.push(evidence)
+    return response
+}
+
+function validateEmptyContextFreeData(value) {
+    assert(!value?.context_free_actions?.length, 'Context-free actions are outside this test')
+    assert(!value?.transaction?.context_free_actions?.length, 'Context-free actions are outside this test')
+    assert(!value?.context_free_data?.length, 'Non-empty context-free data is outside this test')
+    assert(!value?.transaction?.context_free_data?.length, 'Non-empty context-free data is outside this test')
+}
+
+
+const context = (value) => new TextEncoder().encode(value)
+const algorithms = {
+    1: {name: 'MLDSA87', publicKeySize: 2592, signatureSize: 4627},
+    2: {name: 'FALCON1024', publicKeySize: 1793, signatureSize: 1280},
+}
+
+function publicKeyBytes(algorithm, text) {
+    assert(text.startsWith('PUB_' + algorithm + '_'), 'Finalizer key algorithm mismatch')
+    if (algorithm === 'FALCON1024') return Falcon1024.decodePublicKey(text).array
+    assert.equal(algorithm, 'MLDSA87')
+    return PublicKey.from(text).data.array
+}
+
+function verifyVote(algorithm, signature, key, chainId, message) {
+    if (algorithm === 'FALCON1024') {
+        const domain = context('Antelope-Falcon1024-Finality-v1')
+        assert(falcon1024padded.verify(signature, Buffer.concat([domain, chainId, message]), key),
+            'Independent Falcon-1024 verification failed')
+    } else {
+        assert.equal(algorithm, 'MLDSA87')
+        assert(ml_dsa87.verify(signature, Buffer.concat([chainId, message]), key,
+            {context: context('Antelope-MLDSA87-Finality-v1')}), 'Independent ML-DSA-87 verification failed')
+    }
+}
+const littleInteger = (bytes) => BigInt('0x' + Buffer.from(bytes).reverse().toString('hex'))
+const blsPublic = (text) => {
+    const data = Buffer.from(text.slice('PUB_BLS_'.length), 'base64url')
+    assert.equal(data.length, 100)
+    return bls12_381.G1.Point.fromAffine({x: littleInteger(data.subarray(0, 48)), y: littleInteger(data.subarray(48, 96))})
+}
+const blsSignature = (data) => bls12_381.G2.Point.fromAffine({
+    x: {c0: littleInteger(data.subarray(0, 48)), c1: littleInteger(data.subarray(48, 96))},
+    y: {c0: littleInteger(data.subarray(96, 144)), c1: littleInteger(data.subarray(144, 192))},
+})
+
+class Reader {
+    constructor(hex) { this.data = Buffer.from(hex, 'hex'); this.offset = 0 }
+    read(size) {
+        assert(this.offset + size <= this.data.length, 'Truncated consensus encoding')
+        const result = this.data.subarray(this.offset, this.offset + size)
+        this.offset += size
+        return result
+    }
+    byte() { return this.read(1)[0] }
+    varuint() {
+        let result = 0
+        for (let shift = 0; shift <= 28; shift += 7) {
+            const byte = this.byte()
+            result += (byte & 127) * 2 ** shift
+            if (!(byte & 128)) return result
+        }
+        throw new Error('Invalid varuint')
+    }
+    bitset() {
+        const present = this.byte()
+        assert(present === 0 || present === 1)
+        if (!present) return null
+        const size = this.varuint()
+        assert(size <= 128)
+        const data = this.read(Math.ceil(size / 8))
+        if (size % 8) assert.equal(data.at(-1) >>> (size % 8), 0)
+        return Array.from({length: size}, (_, i) => Boolean(data[i >> 3] & (1 << (i % 8))))
+    }
+    proof() {
+        const strong = this.bitset()
+        const weak = this.bitset()
+        const size = this.varuint()
+        if (size === 192) return {strong, weak, algorithm: 'BLS', signature: this.read(192)}
+        assert.equal(size, 0)
+        const scheme = algorithms[this.varuint()]
+        assert(scheme, 'Unknown PQ proof type')
+        const count = this.varuint()
+        assert(count <= 128)
+        return {strong, weak, algorithm: scheme.name, signatures: Array.from({length: count}, () => this.read(scheme.signatureSize))}
+    }
+}
+
+function verifyProof(proof, policy, chainId, digest) {
+    assert(policy?.finalizers?.length > 0, 'Missing policy for QC proof')
+    const count = policy.finalizers.length
+    assert(policy.finalizers.every((member) => member.public_key.startsWith('PUB_' + proof.algorithm + '_')),
+        'Each QC proof must match all keys in its policy')
+    if (proof.strong) assert.equal(proof.strong.length, count)
+    if (proof.weak) assert.equal(proof.weak.length, count)
+    let strongWeight = 0n
+    let totalWeight = 0n
+    const votes = []
+    for (let i = 0; i < count; i++) {
+        const strong = proof.strong?.[i] || false
+        const weak = proof.weak?.[i] || false
+        assert(!(strong && weak), 'Conflicting strong/weak bitmap')
+        if (!strong && !weak) continue
+        const member = policy.finalizers[i]
+        const weight = BigInt(member.weight)
+        totalWeight += weight
+        if (strong) strongWeight += weight
+        const message = strong ? digest : Buffer.concat([digest, Buffer.from('WEAK')])
+        votes.push({member, index: i, strong, message})
+    }
+    const threshold = BigInt(policy.threshold)
+    assert((proof.weak ? totalWeight : strongWeight) >= threshold, 'QC lacks quorum weight')
+    if (proof.algorithm !== 'BLS') {
+        assert.equal(votes.length, proof.signatures.length, 'Bitmap/signature count mismatch')
+        votes.forEach((vote, i) => {
+            const key = publicKeyBytes(proof.algorithm, vote.member.public_key)
+            verifyVote(proof.algorithm, proof.signatures[i], key, chainId, vote.message)
+        })
+    } else {
+        const bls = bls12_381.longSignatures
+        const items = votes.map((vote) => ({publicKey: blsPublic(vote.member.public_key), message: bls.hash(vote.message)}))
+        assert(bls.verifyBatch(blsSignature(proof.signature), items), 'Independent BLS QC verification failed')
+    }
+    return {algorithm: proof.algorithm, generation: policy.generation, signatures: votes.length,
+        strongWeight: String(strongWeight), totalWeight: String(totalWeight), threshold: String(threshold),
+        memberIndexes: votes.map((vote) => vote.index)}
+}
+
+async function consensusCommand() {
+    if (input.command === 'generate-consensus') {
+        const keys = {bootstrap: PrivateKey.generate('K1'), sdk: PrivateKey.generate('MLDSA87')}
+        for (const account of input.accounts) {
+            keys[account + '_account'] = PrivateKey.generate('K1')
+            keys[account + '_legacy_producer'] = PrivateKey.generate('K1')
+            keys[account + '_finalizer'] = PrivateKey.generate('MLDSA87')
+        }
+        const backup = Object.fromEntries(Object.entries(keys).map(([name, key]) => [name, String(key)]))
+        const publicKeys = Object.fromEntries(Object.entries(keys).map(([name, key]) => [name, String(key.toPublic())]))
+        for (const account of input.accounts) {
+            const {privateKey, publicKey} = Falcon1024.generate()
+            backup[account + '_falcon'] = privateKey
+            publicKeys[account + '_falcon'] = publicKey
+        }
+        secrets.push(...Object.values(backup))
+        await writeFile(input.backup, JSON.stringify(backup) + '\n', {mode: 0o600, flag: 'wx'})
+        return {publicKeys}
+    }
+    if (input.command === 'pop') {
+        const encoded = await encodedKey()
+        if (encoded.startsWith('PVT_FALCON1024_')) {
+            const publicKey = Falcon1024.getPublicKey(encoded)
+            const proof = signFalconFinalizerProof(encoded, input.chainId, input.account)
+            assert(verifyFalconFinalizerProof(publicKey, proof, input.chainId, input.account))
+            return {public_key: String(Falcon1024.decodePublicKey(publicKey)), proof: String(proof)}
+        }
+        const key = PrivateKey.from(encoded)
+        const publicKey = key.toPublic()
+        const proof = signFinalizerProof(key, input.chainId, input.account)
+        assert(verifyFinalizerProof(publicKey, proof, input.chainId, input.account))
+        return {public_key: String(publicKey.data), proof: String(proof)}
+    }
+    if (input.command === 'verify-qc') {
+        const reader = new Reader(input.qc)
+        const blockNum = reader.read(4).readUInt32LE()
+        assert.equal(blockNum, input.state.block_num)
+        const active = reader.proof()
+        const hasPending = reader.byte()
+        assert(hasPending === 0 || hasPending === 1)
+        const pending = hasPending ? reader.proof() : null
+        assert.equal(reader.offset, reader.data.length)
+        assert.equal(Boolean(pending), Boolean(input.state.pending_finalizer_policy), 'Missing or extra pending QC proof')
+        const digest = Buffer.from(input.state.finality_digest, 'hex')
+        const chainId = Buffer.from(input.chainId, 'hex')
+        const proofs = [verifyProof(active, input.state.active_finalizer_policy, chainId, digest)]
+        if (pending) proofs.push(verifyProof(pending, input.state.pending_finalizer_policy, chainId, digest))
+        return {blockNum, blockId: input.state.block_id, bytes: reader.data.length, proofs}
+    }
+    if (input.command === 'verify-votes') {
+        const counts = {BLS: 0, MLDSA87: 0, FALCON1024: 0}
+        let unavailable = 0
+        const strengths = new Map()
+        for (const evidence of input.votes) {
+            const reader = new Reader(evidence.wire)
+            assert.equal(reader.varuint(), 9)
+            const blockId = reader.read(32).toString('hex')
+            const strong = reader.byte()
+            assert(strong === 0 || strong === 1)
+            let key
+            let algorithm, version
+            const keySize = reader.varuint()
+            if (keySize === 96) { algorithm = 'BLS'; key = reader.read(96) }
+            else {
+                assert.equal(keySize, 0)
+                version = reader.varuint()
+                const scheme = algorithms[version]
+                assert(scheme, 'Unknown vote key type')
+                algorithm = scheme.name
+                key = reader.read(scheme.publicKeySize)
+            }
+            const signatureSize = reader.varuint()
+            let signature
+            if (algorithm === 'BLS') {
+                assert.equal(signatureSize, 192)
+                signature = reader.read(192)
+            } else {
+                assert.equal(signatureSize, 0)
+                assert.equal(reader.varuint(), version)
+                signature = reader.read(algorithms[version].signatureSize)
+            }
+            assert.equal(reader.offset, reader.data.length)
+            const state = input.states[blockId]
+            if (!state?.finality_digest || /^0+$/.test(state.finality_digest)) { unavailable++; continue }
+            const members = [state.active_finalizer_policy, state.pending_finalizer_policy].filter(Boolean).flatMap((p) => p.finalizers)
+            const member = members.find((m) => {
+                if (algorithm === 'BLS' && m.public_key.startsWith('PUB_BLS_'))
+                    return Buffer.from(m.public_key.slice(8), 'base64url').subarray(0, 96).equals(key)
+                if (algorithm !== 'BLS' && m.public_key.startsWith('PUB_' + algorithm + '_'))
+                    return Buffer.from(publicKeyBytes(algorithm, m.public_key)).equals(key)
+                return false
+            })
+            assert(member, 'Vote key absent from the referenced policies')
+            let message = Buffer.from(state.finality_digest, 'hex')
+            if (!strong) message = Buffer.concat([message, Buffer.from('WEAK')])
+            if (algorithm !== 'BLS') {
+                verifyVote(algorithm, signature, key, Buffer.from(input.chainId, 'hex'), message)
+            } else {
+                assert(bls12_381.longSignatures.verify(blsSignature(signature), bls12_381.longSignatures.hash(message), blsPublic(member.public_key)),
+                    'Independent BLS vote verification failed')
+            }
+            counts[algorithm]++
+            const identity = key.toString('hex') + blockId
+            if (strengths.has(identity)) assert.equal(strengths.get(identity), strong, 'A key emitted conflicting vote strengths for one block')
+            strengths.set(identity, strong)
+        }
+        assert(Object.values(counts).every((count) => count > 0), 'Missing one or more vote schemes')
+        return {counts, unavailable, checkedVoteIdentities: strengths.size}
+    }
+    return null
+}
+
+async function execute() {
+    const consensus = await consensusCommand()
+    if (consensus) return consensus
+    const client = new APIClient({url: input.url, fetch: trackedFetch})
+    if (input.command === 'consensus-info') {
+        const info = await client.v1.chain.get_finalizer_info(input.blockId)
+        return {info: Serializer.objectify(info)}
+    }
+    assert.equal(input.command, 'transact', 'Unknown driver command')
+    validateEmptyContextFreeData(input.args)
+    const key = PrivateKey.from(await encodedKey())
+    const session = new Session({
+        chain: {id: input.chainId, url: input.url},
+        permissionLevel: input.permissionLevel,
+        walletPlugin: new WalletPluginPrivateKey(key),
+    }, {
+        fetch: trackedFetch,
+        allowModify: false,
+        transactPlugins: [],
+        awaitIrreversible: false,
+        broadcastOptions: {retryTrx: false},
+        expireSeconds: 120,
+    })
+    const result = await session.transact(input.args, {
+        broadcast: input.broadcast !== false,
+        allowModify: false,
+        transactPlugins: [],
+        awaitIrreversible: false,
+        broadcastOptions: {retryTrx: false},
+    })
+    assert.equal(result.signatures.length, 1, 'Expected exactly one SDK signature')
+    const digest = result.resolved.signingDigest
+    assert(result.signatures[0].verifyDigest(digest, key.toPublic()), 'SDK signature did not verify locally')
+    const transaction = Serializer.objectify(result.resolved.transaction)
+    return {
+        publicKey: String(key.toPublic()),
+        digest: String(digest),
+        transaction,
+        signatures: result.signatures.map(String),
+        response: result.response,
+        request: result.request.encode(),
+    }
+}
+
+try {
+    const result = await execute()
+    process.stdout.write(JSON.stringify({ok: true, pid: process.pid, ...result, requests}) + '\n')
+} catch (error) {
+    process.stdout.write(JSON.stringify({ok: false, pid: process.pid, error: redact(error?.stack || error), requests}) + '\n')
+    process.exitCode = 1
+}
